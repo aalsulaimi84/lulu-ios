@@ -1,0 +1,105 @@
+# iPhone/iPad build of "Lulu: Lanterns of the Deep" -> TestFlight. Run by hand: Actions -> "iOS Lulu" -> Run workflow.
+# No Mac needed. Unity (on the Windows PC) writes an Xcode project; it is zipped and attached to a GitHub Release of
+# this repo (too big for git). GitHub's macOS runner downloads it, builds it and uploads it with an App Store
+# Connect API key. Same method and same Apple team as the two earlier apps.
+# Secrets (Settings -> Secrets and variables -> Actions):
+#   ASC_KEY_ID     the API key's Key ID (10 characters)
+#   ASC_ISSUER_ID  the Issuer ID shown above the keys list (a UUID)
+#   ASC_KEY_P8     the AuthKey_XXXXXXXXXX.p8 file, base64-encoded
+name: iOS Lulu
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag that holds lulu-xcode.zip (for example build-2)"
+        required: true
+
+concurrency:
+  group: ios-lulu
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      TEAM_ID: 3G27CTVA4F
+    steps:
+      - uses: actions/checkout@v4
+
+      # App Store uploads must be built with a current Xcode / iOS SDK
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Download the Xcode project Unity wrote
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --pattern "lulu-xcode.zip" --dir "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/xcode"
+          unzip -q "$RUNNER_TEMP/lulu-xcode.zip" -d "$RUNNER_TEMP/xcode"
+          test -d "$RUNNER_TEMP/xcode/Unity-iPhone.xcodeproj" || { echo "::error::Unity-iPhone.xcodeproj is not at the top of the zip"; exit 1; }
+          # scripts lose their executable bit when zipped on Windows
+          find "$RUNNER_TEMP/xcode" -name "*.sh" -exec chmod +x {} +
+          chmod +x "$RUNNER_TEMP/xcode/MapFileParser.sh" 2>/dev/null || true
+
+      - name: App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_KEY_P8" ]; then echo "::error::ASC_KEY_ID / ASC_KEY_P8 secrets are missing"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/asc"
+          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      # Archived unsigned: automatic signing at archive time wants a development profile, which needs a
+      # registered iPhone. The export step below signs it for the App Store instead (Apple cloud signing).
+      - name: Archive (unsigned)
+        working-directory: ${{ runner.temp }}/xcode
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Lulu.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive | tee "$RUNNER_TEMP/archive.log" | grep -E "error:|warning: .*sign|ARCHIVE (SUCCEEDED|FAILED)" || true
+          test -d "$RUNNER_TEMP/Lulu.xcarchive" || { echo "::error::archive failed, see the ios-build-logs artifact"; exit 1; }
+
+      - name: Export and upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Lulu.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/export.log"
+          echo "Uploaded. It shows in TestFlight after Apple's processing (10-30 min)."
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/export.log
+          if-no-files-found: ignore
+
+      - name: Remove the API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
