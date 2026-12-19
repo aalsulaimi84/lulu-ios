@@ -1,18 +1,19 @@
 # iPhone/iPad build of "Lulu: Lanterns of the Deep" -> TestFlight. Run by hand: Actions -> "iOS Lulu" -> Run workflow.
 # No Mac needed. Unity (on the Windows PC) writes an Xcode project; it is zipped and attached to a GitHub Release of
-# this repo (too big for git). GitHub's macOS runner downloads it, builds it and uploads it with an App Store
+# this repo, encrypted (too big for git; the repo is public, the game files are not). GitHub's macOS runner downloads it, builds it and uploads it with an App Store
 # Connect API key. Same method and same Apple team as the two earlier apps.
 # Secrets (Settings -> Secrets and variables -> Actions):
 #   ASC_KEY_ID     the API key's Key ID (10 characters)
 #   ASC_ISSUER_ID  the Issuer ID shown above the keys list (a UUID)
 #   ASC_KEY_P8     the AuthKey_XXXXXXXXXX.p8 file, base64-encoded
+#   XCODE_ZIP_PASS the password that unlocks lulu-xcode.zip.gpg
 name: iOS Lulu
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag that holds lulu-xcode.zip (for example build-2)"
+        description: "Release tag that holds lulu-xcode.zip.gpg (for example build-7)"
         required: true
 
 concurrency:
@@ -33,17 +34,22 @@ jobs:
         with:
           xcode-version: latest-stable
 
-      - name: Download the Xcode project Unity wrote
+      - name: Download and unlock the Xcode project Unity wrote
         env:
           GH_TOKEN: ${{ github.token }}
+          XCODE_ZIP_PASS: ${{ secrets.XCODE_ZIP_PASS }}
         run: |
-          gh release download "${{ inputs.tag }}" --pattern "lulu-xcode.zip" --dir "$RUNNER_TEMP"
+          if [ -z "$XCODE_ZIP_PASS" ]; then echo "::error::XCODE_ZIP_PASS secret is missing"; exit 1; fi
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --pattern "lulu-xcode.zip.gpg" --dir "$RUNNER_TEMP"
+          printf '%s' "$XCODE_ZIP_PASS" > "$RUNNER_TEMP/zp"
+          gpg --batch --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/zp" -o "$RUNNER_TEMP/lulu-xcode.zip" -d "$RUNNER_TEMP/lulu-xcode.zip.gpg"
+          rm -f "$RUNNER_TEMP/zp" "$RUNNER_TEMP/lulu-xcode.zip.gpg"
           mkdir -p "$RUNNER_TEMP/xcode"
           unzip -q "$RUNNER_TEMP/lulu-xcode.zip" -d "$RUNNER_TEMP/xcode"
+          rm -f "$RUNNER_TEMP/lulu-xcode.zip"
           test -d "$RUNNER_TEMP/xcode/Unity-iPhone.xcodeproj" || { echo "::error::Unity-iPhone.xcodeproj is not at the top of the zip"; exit 1; }
           # scripts lose their executable bit when zipped on Windows
           find "$RUNNER_TEMP/xcode" -name "*.sh" -exec chmod +x {} +
-          chmod +x "$RUNNER_TEMP/xcode/MapFileParser.sh" 2>/dev/null || true
 
       - name: App Store Connect API key
         env:
@@ -72,6 +78,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             archive | tee "$RUNNER_TEMP/archive.log" | grep -E "error:|warning: .*sign|ARCHIVE (SUCCEEDED|FAILED)" || true
+          grep -E "error:|warning: .*sign|ARCHIVE (SUCCEEDED|FAILED)" "$RUNNER_TEMP/archive.log" | sed "s#$RUNNER_TEMP#TEMP#g" | tail -200 > "$RUNNER_TEMP/archive-errors.log" || true
           test -d "$RUNNER_TEMP/Lulu.xcarchive" || { echo "::error::archive failed, see the ios-build-logs artifact"; exit 1; }
 
       - name: Export and upload to App Store Connect
@@ -96,7 +103,7 @@ jobs:
         with:
           name: ios-build-logs-${{ github.run_number }}
           path: |
-            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/archive-errors.log
             ${{ runner.temp }}/export.log
           if-no-files-found: ignore
 
